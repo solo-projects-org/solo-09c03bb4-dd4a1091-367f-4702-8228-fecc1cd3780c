@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from contextlib import asynccontextmanager
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, Query, Request, Response
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
@@ -52,10 +52,16 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # ------------------------------------------------------------------ #
 
     def error(
-        status: int, code: str, message: str, **extra
+        status: int, code: str, message: str, headers: dict | None = None, **extra
     ) -> JSONResponse:
         body = {"error": {"code": code, "message": message, **extra}}
-        return JSONResponse(status_code=status, content=body)
+        return JSONResponse(status_code=status, content=body, headers=headers)
+
+    def _work_headers(lp_calls: int, rebuild_groups: int) -> dict[str, str]:
+        return {
+            "X-LP-Calls": str(lp_calls),
+            "X-Rebuilt-Groups": str(rebuild_groups),
+        }
 
     @app.exception_handler(ValidationFailure)
     async def _validation_failure(_: Request, exc: ValidationFailure):
@@ -192,12 +198,13 @@ def create_app(db_path: str | None = None) -> FastAPI:
     # ------------------------------------------------------------------ #
 
     @app.post("/trials")
-    def create_trial(payload: TrialRequest):
+    def create_trial(payload: TrialRequest, response: Response):
         from .models import Balance
 
         repo = app.state.repo
         # Exactly one read of the month's stored quotes per trial; every group
-        # in this trial therefore shares one consistent snapshot.
+        # in this trial therefore shares one consistent snapshot.  Corrections
+        # committed afterwards are visible only to the next trial.
         quotes = repo.list_quotes(payload.month)
         balances = [
             Balance(ccy=b.currency, amount=b.amount) for b in payload.balances
@@ -205,21 +212,26 @@ def create_app(db_path: str | None = None) -> FastAPI:
         try:
             result = run_trial(payload.month, quotes, balances)
         except TrialBlocked as exc:
-            # Groups that did solve are reported for diagnosis only; no net
-            # value is returned because the trial as a whole is paused.
+            # Groups that are usable are reported for diagnosis only; no net
+            # value is returned because the trial as a whole is paused.  Their
+            # net-value ends were not rebuilt, so the work headers stay low.
+            headers = _work_headers(exc.lp_calls, exc.rebuild_groups)
             return error(
                 409,
                 "trial_blocked",
                 "trial paused: at least one balance group cannot be valued",
+                headers=headers,
                 reasons=[r.as_dict() for r in exc.reasons],
-                solved_groups=[
-                    {"id": g.group, "currencies": g.currencies}
-                    for g in exc.solved
-                ],
+                solved_groups=[g.as_dict() for g in exc.solved],
                 quotes_read=len(quotes),
             )
         body = result.as_dict()
         body["quotes_read"] = len(quotes)
+        # Actual work done this request, also echoed as headers.  The body shape
+        # is unchanged so existing clients keep working.
+        response.headers.update(
+            _work_headers(result.lp_calls, result.rebuild_groups)
+        )
         return body
 
     @app.get("/health")

@@ -55,13 +55,26 @@ _VALUE_TOL = 1e-7
 class TrialBlocked(Exception):
     """Trial paused: at least one involved group cannot produce a value.
 
-    ``solved`` lists the groups that *did* solve; they are informational only,
-    because a paused trial returns no net value.
+    ``solved`` lists the groups that are *usable* (their quote systems are
+    feasible); it is diagnostic only, because a paused trial returns no net
+    value.  Those groups were checked with a single feasibility LP and no
+    replayable rate set was reconstructed for them.
+
+    ``lp_calls`` / ``rebuild_groups`` are the actual work done, reported in
+    response headers.
     """
 
-    def __init__(self, reasons: list["BlockReason"], solved: list["GroupSolution"]):
+    def __init__(
+        self,
+        reasons: list["BlockReason"],
+        solved: list["UsableGroup"],
+        lp_calls: int,
+        rebuild_groups: int,
+    ):
         self.reasons = reasons
         self.solved = solved
+        self.lp_calls = lp_calls
+        self.rebuild_groups = rebuild_groups
         super().__init__("trial blocked")
 
 
@@ -83,6 +96,21 @@ class BlockReason:
         }
 
 
+@dataclass(frozen=True)
+class UsableGroup:
+    """An involved group whose quotes are feasible.  Diagnostic only: a paused
+    trial reports no net value, so no rate set is rebuilt for it."""
+
+    group: str
+    currencies: list[str]
+    tickets: list[str]
+
+    def as_dict(self) -> dict:
+        # Same shape as the pre-existing `solved_groups` entries: the tickets
+        # are already listed on the block reasons for the failing groups.
+        return {"id": self.group, "currencies": self.currencies}
+
+
 @dataclass
 class GroupSolution:
     group: str
@@ -101,6 +129,8 @@ class TrialResult:
     quotes: list[Quote]
     groups: list[GroupSolution]
     balance_amounts: dict[str, Decimal]
+    lp_calls: int = 0
+    rebuild_groups: int = 0
 
     def _merged(self, which: str) -> tuple[dict[str, Fraction], dict[str, dict]]:
         rates: dict[str, Fraction] = {CNY: Fraction(1)}
@@ -542,20 +572,57 @@ def _numeric_provenance(
     return out
 
 
-def _solve_group(
-    component: list[str],
-    quotes: list[Quote],
-    amounts: dict[str, Decimal],
-) -> GroupSolution:
+def _probe_group(
+    component: list[str], quotes: list[Quote], amounts: dict[str, Decimal]
+) -> "_GroupProbe":
+    """First LP: the minimum direction doubles as the feasibility check.
+
+    No replayable rate set is rebuilt here, so this is the only LP a group
+    costs while the trial is paused.
+    """
     currencies = sorted(component)
-    x_min, v_min, _ = _solve_direction(currencies, quotes, amounts, maximize=False)
-    x_max, v_max, _ = _solve_direction(currencies, quotes, amounts, maximize=True)
+    x_min, v_min, _scale = _solve_direction(
+        currencies, quotes, amounts, maximize=False
+    )
+    return _GroupProbe(
+        component=component,
+        currencies=currencies,
+        quotes=quotes,
+        amounts=amounts,
+        x_min=x_min,
+        v_min=v_min,
+    )
+
+
+@dataclass
+class _GroupProbe:
+    component: list[str]
+    currencies: list[str]
+    quotes: list[Quote]
+    amounts: dict[str, Decimal]
+    x_min: np.ndarray
+    v_min: float
+
+
+def _finish_group(probe: _GroupProbe) -> GroupSolution:
+    """Second LP plus exact reconstruction for both ends.
+
+    Only called once the whole trial is known to produce numbers.
+    """
+    currencies, quotes, amounts = (
+        probe.currencies,
+        probe.quotes,
+        probe.amounts,
+    )
+    x_max, v_max, _scale = _solve_direction(
+        currencies, quotes, amounts, maximize=True
+    )
 
     min_solution = max_solution = None
     for tol in _ACTIVE_TOLERANCES:
         if min_solution is None:
             min_solution = _exact_rates(
-                x_min, currencies, quotes, amounts, v_min, tol
+                probe.x_min, currencies, quotes, amounts, probe.v_min, tol
             )
         if max_solution is None:
             max_solution = _exact_rates(
@@ -566,7 +633,7 @@ def _solve_group(
 
     exact = min_solution is not None and max_solution is not None
     if min_solution is None:
-        min_rates = _numeric_rates(x_min, currencies)
+        min_rates = _numeric_rates(probe.x_min, currencies)
         min_prov = _numeric_provenance(min_rates, currencies)
     else:
         min_rates, min_prov = min_solution
@@ -577,7 +644,7 @@ def _solve_group(
         max_rates, max_prov = max_solution
 
     return GroupSolution(
-        group=_group_id(component),
+        group=_group_id(probe.component),
         currencies=currencies,
         tickets=[q.ticket_no for q in quotes],
         min_rates=min_rates,
@@ -596,7 +663,20 @@ def _solve_group(
 def run_trial(
     month: str, quotes: list[Quote], balances: list[Balance]
 ) -> TrialResult:
-    """Group, validate and solve.  Raises ``TrialBlocked`` when the trial must pause."""
+    """Group, validate and solve.  Raises ``TrialBlocked`` when the trial must pause.
+
+    Work is staged so a paused trial stays cheap:
+
+    * every involved, CNY-anchored group is *probed* with one feasibility LP
+      (the minimum direction).  No replayable rate set is reconstructed.
+    * as soon as any reason is known the trial pauses: the probes of the usable
+      groups are reported as diagnostics and no second LP or rate rebuild runs.
+    * only when no reason exists does each group get its second LP (the maximum
+      direction) and the exact corner reconstruction for both ends.
+
+    Each group therefore costs at most one LP when paused and at most two when
+    the trial produces numbers.
+    """
     amounts = aggregate_balances(balances)
     # Zero balances cannot change the net value and need no conversion chain.
     nonzero = {c: a for c, a in amounts.items() if a != 0}
@@ -606,7 +686,8 @@ def run_trial(
     components, anchored = _components(quotes, currencies)
 
     reasons: list[BlockReason] = []
-    solutions: list[GroupSolution] = []
+    probes: list[_GroupProbe] = []
+    lp_calls = 0
 
     # A CNY->CNY ticket is vacuous unless it excludes 1 (CNY is worth 1 CNY);
     # such a ticket contradicts the base rate itself.
@@ -659,8 +740,9 @@ def run_trial(
             continue
 
         group_amounts = {c: nonzero[c] for c in comp if c in nonzero}
+        lp_calls += 1
         try:
-            solutions.append(_solve_group(comp, group_quotes, group_amounts))
+            probes.append(_probe_group(comp, group_quotes, group_amounts))
         except _InfeasibleGroup:
             reasons.append(
                 BlockReason(
@@ -677,13 +759,41 @@ def run_trial(
 
     if reasons:
         reasons.sort(key=lambda r: (r.code, r.group or ""))
-        raise TrialBlocked(reasons, solutions)
+        # Usable groups are listed by their CNY-anchored, feasible quote systems
+        # only; their net-value ends and replayable rates are not rebuilt.
+        usable = sorted(
+            (
+                UsableGroup(
+                    group=_group_id(p.component),
+                    currencies=sorted(p.component),
+                    tickets=[q.ticket_no for q in p.quotes],
+                )
+                for p in probes
+            ),
+            key=lambda g: g.group,
+        )
+        raise TrialBlocked(
+            reasons,
+            usable,
+            lp_calls=lp_calls,
+            rebuild_groups=0,
+        )
+
+    solutions: list[GroupSolution] = []
+    for probe in probes:
+        # Second LP (maximum direction) + exact reconstruction, only now that
+        # the trial is known to produce numbers.
+        lp_calls += 1
+        solutions.append(_finish_group(probe))
 
     return TrialResult(
         month=month,
         quotes=sorted(quotes, key=lambda q: q.ticket_no),
         groups=sorted(solutions, key=lambda g: g.group),
         balance_amounts=nonzero,
+        lp_calls=lp_calls,
+        # Every producing group rebuilds exact rates for both ends.
+        rebuild_groups=len(solutions),
     )
 
 
